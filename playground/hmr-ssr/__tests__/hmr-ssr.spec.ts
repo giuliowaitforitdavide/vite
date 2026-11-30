@@ -21,7 +21,7 @@ import {
 import {
   addFile,
   createInMemoryLogger,
-  editFile,
+  editFile as editFileNow,
   isBuild,
   isBundledDev,
   promiseWithResolvers,
@@ -37,6 +37,32 @@ const serverLogs: string[] = []
 let runner: ModuleRunner
 
 const logsEmitter = new EventEmitter()
+
+// chokidar (v3) throttles `change` events per file: a change it sees within
+// 50ms of the previous `change` event for the same file is dropped, and no
+// event is emitted for it later. The polling watcher usually notices an edit
+// on its next poll, but when stat calls are slow (seen on Windows CI) the next
+// poll can run right after the previous one. An edit made just after the
+// previous update of the same file was applied can then be reported within
+// the throttle window and be lost, so the expected update never happens.
+const CHOKIDAR_CHANGE_THROTTLE_MS = 50
+const lastChangeEventTime = new Map<string, number>()
+
+/**
+ * `editFile` that leaves enough time since the watcher's last `change` event
+ * for the same file so that this edit is not dropped by chokidar's throttle.
+ * It stays synchronous to keep the order of file operations in the tests.
+ */
+function editFile(filename: string, replacer: (content: string) => string) {
+  const last = lastChangeEventTime.get(slash(resolve(testDir, filename)))
+  if (last !== undefined) {
+    const wait = last + CHOKIDAR_CHANGE_THROTTLE_MS + 10 - performance.now()
+    if (wait > 0) {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, wait)
+    }
+  }
+  editFileNow(filename, replacer)
+}
 
 afterAll(async () => {
   await server?.close()
@@ -1201,6 +1227,11 @@ async function setupModuleRunner(
   })
 
   runner = (server.environments.ssr as RunnableDevEnvironment).runner
+
+  lastChangeEventTime.clear()
+  server.watcher.on('change', (file) => {
+    lastChangeEventTime.set(slash(resolve(file)), performance.now())
+  })
 
   await waitForWatcher(server, waitForFile)
 
